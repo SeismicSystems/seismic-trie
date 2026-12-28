@@ -82,6 +82,8 @@ proptest = { version = "1.5", optional = true }
 proptest-derive = { version = "0.5", optional = true }
 
 [dev-dependencies]
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+serde_json = "1.0"
 hash-db = "0.15"
 plain_hasher = "0.2"
 triehash = "0.8.4"
