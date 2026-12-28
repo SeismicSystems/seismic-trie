@@ -86,7 +86,8 @@ where
         }
         // Check if the node that we just decoded (or root node, if we just started) matches
         // the expected node from the proof.
-        if Some(RlpNode::from_rlp(node).as_slice()) != last_decoded_node.as_deref() {
+        if !matches!(&last_decoded_node, Some(NodeDecodingResult::Node(expected)) if RlpNode::from_rlp(node).as_slice() == expected.as_slice())
+        {
             let got = Some(Bytes::copy_from_slice(node));
             let expected = last_decoded_node.as_deref().map(Bytes::copy_from_slice);
             return Err(ProofVerificationError::ValueMismatch {
@@ -107,7 +108,20 @@ where
         )?;
     }
 
-    // Last decoded node should have the key that we are looking for.
+    // A pending child on the requested path means the proof ended early.
+    // Divergence at an extension, however, is a valid exclusion.
+    if key.starts_with(&walked_path)
+        && matches!(last_decoded_node, Some(NodeDecodingResult::Node(_)))
+    {
+        return Err(ProofVerificationError::ValueMismatch {
+            path: key,
+            got: last_decoded_node.as_deref().map(Bytes::copy_from_slice),
+            expected: expected_value.map(Bytes::from),
+            got_private: last_decoded_node_is_private,
+            expected_private: expected_is_private,
+        });
+    }
+
     last_decoded_node = last_decoded_node.filter(|_| walked_path == key);
     // For exclusion proofs (expected_value is None), we don't check the privacy flag
     // because the privacy of an adjacent leaf where the proof terminates is irrelevant.
@@ -150,6 +164,20 @@ impl Deref for NodeDecodingResult {
     }
 }
 
+/// Appends `path` to the walked path. Rejects a cumulative path longer than a 256-bit key, since
+/// [`Nibbles::extend`] panics beyond that length.
+#[inline]
+fn extend_walked_path(
+    walked_path: &mut Nibbles,
+    path: &Nibbles,
+) -> Result<(), ProofVerificationError> {
+    if walked_path.len() + path.len() > B256::len_bytes() * 2 {
+        return Err(alloy_rlp::Error::Custom("proof path exceeds 64 nibbles").into());
+    }
+    walked_path.extend(path);
+    Ok(())
+}
+
 #[inline]
 fn process_trie_node(
     node: TrieNode,
@@ -162,7 +190,7 @@ fn process_trie_node(
             process_branch(branch, walked_path, key, last_decoded_node_is_private)?
         }
         TrieNode::Extension(extension) => {
-            walked_path.extend(&extension.key);
+            extend_walked_path(walked_path, &extension.key)?;
             if extension.child.is_hash() {
                 Some(NodeDecodingResult::Node(extension.child))
             } else {
@@ -175,7 +203,7 @@ fn process_trie_node(
             }
         }
         TrieNode::Leaf(leaf) => {
-            walked_path.extend(&leaf.key);
+            extend_walked_path(walked_path, &leaf.key)?;
             *last_decoded_node_is_private = leaf.is_private;
             Some(NodeDecodingResult::Value(leaf.value))
         }
@@ -217,7 +245,7 @@ fn process_branch(
                                 );
                             }
                             TrieNode::Extension(child_extension) => {
-                                walked_path.extend(&child_extension.key);
+                                extend_walked_path(walked_path, &child_extension.key)?;
 
                                 // If the extension node's child is a hash, the encoded extension
                                 // node itself wouldn't fit for encoding in-place. So this extension
@@ -245,7 +273,7 @@ fn process_branch(
                                 }
                             }
                             TrieNode::Leaf(child_leaf) => {
-                                walked_path.extend(&child_leaf.key);
+                                extend_walked_path(walked_path, &child_leaf.key)?;
                                 *last_decoded_node_is_private = child_leaf.is_private;
                                 return Ok(Some(NodeDecodingResult::Value(child_leaf.value)));
                             }
@@ -275,6 +303,56 @@ mod tests {
     use alloy_primitives::hex;
     use alloy_rlp::{EMPTY_STRING_CODE, Encodable};
     use core::str::FromStr;
+
+    #[test]
+    fn cumulative_path_over_64_nibbles_rejected() {
+        // A hash-linked extension of 30 nibbles followed by a leaf. A leaf of 34 nibbles makes the
+        // walked path exactly the 64 nibbles of the key, while 35 nibbles overflows `Nibbles`.
+        // The value is 32 bytes so the leaf is referenced by hash rather than encoded in-place.
+        let key = Nibbles::from_nibbles([0x1; 64]);
+        let value = vec![0x64; 32];
+        let verify = |leaf_len: usize| {
+            let leaf = TrieNode::Leaf(LeafNode::new(
+                Nibbles::from_nibbles(vec![0x1; leaf_len]),
+                value.clone(),
+                false,
+            ));
+            let leaf = Bytes::from(alloy_rlp::encode(leaf));
+            let child = RlpNode::word_rlp(&alloy_primitives::keccak256(&leaf));
+            let extension =
+                TrieNode::Extension(ExtensionNode::new(Nibbles::from_nibbles([0x1; 30]), child));
+            let extension = Bytes::from(alloy_rlp::encode(extension));
+            let root = alloy_primitives::keccak256(&extension);
+            verify_proof(root, key, Some(value.clone()), false, [&extension, &leaf])
+        };
+
+        assert_eq!(verify(34), Ok(()));
+        assert_eq!(
+            verify(35),
+            Err(ProofVerificationError::Rlp(alloy_rlp::Error::Custom(
+                "proof path exceeds 64 nibbles"
+            )))
+        );
+    }
+
+    #[test]
+    fn truncated_proof_rejected() {
+        let target = Nibbles::unpack(B256::with_last_byte(0x42));
+        let retainer = ProofRetainer::from_iter([target]);
+        let mut builder = HashBuilder::default().with_proof_retainer(retainer);
+        for key in 0..=0xff {
+            let hash = B256::with_last_byte(key);
+            builder.add_leaf(Nibbles::unpack(hash), &hash[..], true);
+        }
+        let root = builder.root();
+        let proof = builder.take_proof_nodes().into_nodes_sorted();
+        let nodes = proof.iter().map(|(_, node)| node);
+        let value = B256::with_last_byte(0x42).to_vec();
+        assert_eq!(verify_proof(root, target, Some(value), true, nodes.clone()), Ok(()));
+        for len in 1..proof.len() {
+            assert!(verify_proof(root, target, None, false, nodes.clone().take(len)).is_err());
+        }
+    }
 
     #[test]
     fn empty_trie() {
